@@ -1,3 +1,22 @@
+### 1.7.4 (Dec 2, 2026)
+
+🛠️ Improvements
+
+- The Location sensors recover on their own after Home Assistant restarts, instead of staying unavailable until the coach moves or the app restarts
+- The Location sensors keep their last known city, state, timezone and elevation while the location source is unavailable
+- The Hughes Shore Power Relay switch shows when the relay has been switched off on 50A Gen 2 Watchdogs. It does not show the relay open during the Watchdog's startup delay.
+- Configuration exports, dashboard prompts, CAN recordings and the import page open behind your Home Assistant login. LibreCoach keeps no files in the public `www` folder and removes the ones it left there, which clears Spook's warning about files reachable without authentication. A download link works for an hour after its notification appears, and exports are deleted after a day.
+
+🐛 Fixes
+
+- LibreCoach starts after a Home Assistant host reboot instead of aborting when the Supervisor is not ready to start Node-RED yet
+- The startup log no longer prints a bashio deprecation warning
+- Hughes Gen 2 Watchdogs no longer show impossible Line 2 voltage, current or power from a corrupted reading. Line 2 shows unknown until a valid reading arrives.
+- The Hughes cumulative energy total no longer dips when Line 2 data is missing, which Home Assistant recorded as a meter reset
+- A Hughes Power Watchdog no longer drops a reading that arrives split across two Bluetooth packets, and no longer shows Line 2 readings left over from before a reconnect
+- Choosing Auto as the fan setting for a Micro-Air zone in Furnace or Gas Heat mode no longer snaps back to the previous setting
+- CAN recording exports give the recording start time in the coach's own time zone instead of US Eastern time
+
 ### 1.7.3 (Oct 8, 2026)
 
 🛠️ Improvements

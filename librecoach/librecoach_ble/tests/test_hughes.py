@@ -184,14 +184,48 @@ def test_v2_30a_frame_reports_relay_open():
         assert state["relay_status"] is False
 
 
-def test_v2_50a_frame_reports_no_relay_status():
+def test_v2_50a_frame_reports_relay_from_open_bit():
     handler = HughesHandler("AA:BB", {"_device_name": "WD_E6_123"})
-    state = handler.parse_status(v2_frame(
-        v2_block(121.4, 14.3, 1735.0, 100.0, relay=0),
-        v2_block(120.2, 8.1, 973.6, 42.3, relay=1),
+    closed = handler.parse_status(v2_frame(
+        v2_block(121.4, 14.3, 1735.0, 100.0, relay=0x00),
+        v2_block(120.2, 8.1, 973.6, 42.3, relay=0x01),
+    ))
+    opened = handler.parse_status(v2_frame(
+        v2_block(121.4, 0.0, 0.0, 100.0, relay=0x10),
+        v2_block(120.2, 0.0, 0.0, 42.3, relay=0x11),
     ))
 
-    assert "relay_status" not in state
+    assert closed["relay_status"] is True
+    assert opened["relay_status"] is False
+
+
+# Frames captured from a WD_E7 on 50A shore power, before and after the relay
+# was opened with command 0x0B payload 0x02.
+E7_RELAY_CLOSED = bytes.fromhex(
+    "2479774001130100440012db79000015c100053ad7003c8a0c000001f2002f85f7"
+    "020000000000177200000013"
+    "11a0000004b60000d89e007d50780000016f0020d5f302000000000017720001"
+    "7121"
+)
+E7_RELAY_OPEN = bytes.fromhex(
+    "2479774001190100440012dcd5000000c1000000e9003c8a0c00000009002f85f7"
+    "02000000000017720010001"
+    "30f710000007400000000007d5078000000000020d5f302000000000017720011"
+    "7121"
+)
+
+
+def test_e7_frames_decode_relay_state():
+    handler = HughesHandler("AA:BB", {"_device_name": "WD_E7_123"})
+
+    closed = handler.parse_status(E7_RELAY_CLOSED)
+    opened = handler.parse_status(E7_RELAY_OPEN)
+
+    assert closed["is_50a"] is True
+    assert closed["relay_status"] is True
+    assert opened["relay_status"] is False
+    assert opened["current_l1"] < 0.1
+    assert opened["neutral_monitoring"] is True
 
 
 def test_v2_50a_frame_decodes_line_two():
@@ -249,7 +283,7 @@ def test_captured_e5_frame_decodes_power_factor_and_neutral_monitoring():
     ) < 0.001
     assert state["neutral_monitoring"] is True
     assert state["neutral_problem"] is False
-    assert "relay_status" not in state
+    assert state["relay_status"] is True
 
 
 def test_line_sums_carry_no_float_tail():
@@ -262,6 +296,183 @@ def test_line_sums_carry_no_float_tail():
     assert state["energy_kwh"] == 4402.61
     assert json.dumps(state["energy_kwh"]) == "4402.61"
     assert state["combined_power"] == 257.1388
+
+
+def test_out_of_range_l2_block_is_treated_as_missing_data():
+    handler = HughesHandler("AA:BB", {"_device_name": "WD_E5_123"})
+    handler.parse_status(v2_frame(
+        v2_block(121.0, 10.0, 1200.0, 1000.0),
+        v2_block(120.5, 5.0, 600.0, 800.0),
+    ))
+
+    sag = handler.parse_status(v2_frame(
+        v2_block(120.8, 10.1, 1212.0, 1000.1),
+        v2_block(30.0, 0.5, 15.0, 800.0),
+    ))
+
+    assert sag["is_50a"] is True
+    assert sag["voltage_l2"] is None
+    assert sag["energy_l2"] is None
+    assert sag["power_factor_l2"] is None
+    assert sag["error_code_l2"] is None
+    # An L1-only sum would under-report; the combined total is withheld.
+    assert sag["combined_power"] is None
+    # The total keeps the last accepted L2 energy rather than collapsing to
+    # L1 alone, which Home Assistant would record as a meter reset.
+    assert sag["energy_kwh"] == 1800.1
+
+
+def test_l2_block_over_voltage_current_or_power_bounds_is_rejected():
+    # The energy upper bound is unreachable in the /10000 unsigned encoding
+    # (field caps near 429,496.7 kWh), so only the live bounds are exercised.
+    for bad in (
+        v2_block(150.0, 5.0, 750.0, 300.0),      # voltage above 145 V
+        v2_block(121.0, 85.0, 1000.0, 300.0),    # current above 80 A
+        v2_block(121.0, 5.0, 25000.0, 300.0),    # power above 20 kW
+    ):
+        handler = HughesHandler("AA:BB", {"_device_name": "WD_E5_123"})
+        handler.parse_status(v2_frame(
+            v2_block(121.0, 10.0, 1200.0, 1000.0),
+            v2_block(120.5, 5.0, 600.0, 800.0),
+        ))
+        state = handler.parse_status(v2_frame(
+            v2_block(120.8, 10.1, 1212.0, 1000.1), bad,
+        ))
+
+        assert state["is_50a"] is True
+        assert state["voltage_l2"] is None
+        assert state["energy_kwh"] == 1800.1
+
+
+def test_l2_block_rejection_does_not_unlatch_a_real_dual_line_unit():
+    handler = HughesHandler("AA:BB", {"_device_name": "WD_E5_123"})
+    state = handler.parse_status(v2_frame(
+        v2_block(121.0, 10.0, 1200.0, 1000.0),
+        v2_block(0.0, 0.0, 0.0, 0.0),
+    ))
+
+    # A 68-byte payload proves the second line even when the L2 breaker is
+    # off and the whole block reads zero; the total stays withheld until an
+    # L2 counter is accepted.
+    assert state["is_50a"] is True
+    assert state["voltage_l2"] is None
+    assert state["energy_kwh"] is None
+    assert state["combined_power"] is None
+
+
+def test_l2_block_at_the_inclusive_bounds_is_accepted():
+    handler = HughesHandler("AA:BB", {"_device_name": "WD_E5_123"})
+    state = handler.parse_status(v2_frame(
+        v2_block(121.0, 10.0, 1200.0, 1000.0),
+        v2_block(90.0, 80.0, 20000.0, 500.0),
+    ))
+
+    assert state["voltage_l2"] == 90.0
+    assert state["current_l2"] == 80.0
+    assert state["power_l2"] == 20000.0
+    assert state["energy_kwh"] == 1500.0
+
+    state = handler.parse_status(v2_frame(
+        v2_block(121.0, 10.0, 1200.0, 1000.0),
+        v2_block(145.0, 5.0, 600.0, 800.0),
+    ))
+    assert state["voltage_l2"] == 145.0
+    assert state["energy_kwh"] == 1800.0
+
+
+def test_l2_rejection_leaves_line_one_block_fields_intact():
+    handler = HughesHandler("AA:BB", {"_device_name": "WD_E5_123"})
+    l1 = lambda **kw: v2_block(121.0, 10.0, 1200.0, 1000.0, **kw)
+    accepted = handler.parse_status(v2_frame(
+        l1(relay=0x00, backlight=4),
+        v2_block(120.5, 5.0, 600.0, 800.0, relay=0x01),
+    ))
+    rejected = handler.parse_status(v2_frame(
+        l1(relay=0x00, backlight=4),
+        v2_block(30.0, 0.5, 15.0, 800.0, relay=0x11),
+    ))
+
+    # Relay, backlight and booster fields all live in the L1 block and must
+    # survive rejection of the L2 block unchanged.
+    assert accepted["relay_status"] is True
+    assert rejected["relay_status"] == accepted["relay_status"]
+    assert rejected["backlight"] == accepted["backlight"] == 4
+    assert rejected["voltage_l1"] == accepted["voltage_l1"]
+
+
+def test_publish_gate_carries_the_episode_and_its_recovery():
+    handler = HughesHandler("AA:BB", {"_device_name": "WD_E5_123"})
+    good = v2_frame(
+        v2_block(121.0, 10.0, 1200.0, 1000.0),
+        v2_block(120.5, 5.0, 600.0, 800.0),
+    )
+    assert len(handler.state_messages(handler.parse_status(good))) == 1
+
+    sag = handler.parse_status(v2_frame(
+        v2_block(121.0, 10.0, 1200.0, 1000.0),
+        v2_block(30.0, 0.5, 15.0, 800.0),
+    ))
+    # Entering the episode publishes (L2 fields and combined go unknown)...
+    assert len(handler.state_messages(sag)) == 1
+    # ...repeating the episode state publishes nothing new...
+    assert handler.state_messages(dict(sag)) == []
+    # ...and the recovery publishes the restored numbers.
+    msgs = handler.state_messages(handler.parse_status(good))
+    assert len(msgs) == 1
+    assert json.loads(msgs[0].payload)["energy_kwh"] == 1800.0
+
+
+def test_single_block_packet_between_dual_blocks_keeps_the_total():
+    # 34-byte payloads on a dual-line unit are possible per the protocol but
+    # not yet captured from a device; the holdback covers the path either way.
+    handler = HughesHandler("AA:BB", {"_device_name": "WD_E6_123"})
+    handler.parse_status(v2_frame(
+        v2_block(121.0, 10.0, 1200.0, 1000.0),
+        v2_block(120.5, 5.0, 600.0, 800.0),
+    ))
+
+    single = handler.parse_status(v2_frame(v2_block(120.9, 10.0, 1200.0, 1000.2)))
+
+    assert single["is_50a"] is True
+    assert single["voltage_l2"] is None
+    assert single["energy_kwh"] == 1800.2
+    assert single["combined_power"] is None
+
+
+def test_single_line_unit_is_unaffected_by_the_dual_line_gates():
+    handler = HughesHandler("AA:BB", {"_device_name": "WD_V5_123"})
+    state = handler.parse_status(v2_frame(v2_block(121.4, 14.3, 1735.0, 142.3)))
+
+    assert state["is_50a"] is False
+    assert state["energy_kwh"] == 142.3
+    assert state["combined_power"] == 1735.0
+
+
+def test_v1_line_two_frame_supplies_the_held_line_two_energy():
+    handler = HughesHandler("AA:BB", {"_device_name": "PMD123"})
+    handler.parse_status(v1_frame(1, energy=100.0))
+    handler.parse_status(v1_frame(2, energy=50.0))
+
+    state = handler.parse_status(v1_frame(1, energy=105.0))
+
+    assert state["is_50a"] is True
+    assert state["energy_kwh"] == 155.0
+
+
+def test_v1_name_proves_the_second_line_before_the_first_line_two_frame():
+    handler = HughesHandler("AA:BB", {"_device_name": "PMD123"})
+    first = handler.parse_status(v1_frame(1, energy=105.0))
+
+    # After a restart the L1-only frame arrives first; the total stays
+    # withheld because the Home Assistant entity previously held L1 + L2
+    # and a lower number would be recorded as a meter reset, recounting
+    # Line 2's lifetime energy.
+    assert first["is_50a"] is False
+    assert first["energy_kwh"] is None
+
+    second = handler.parse_status(v1_frame(2, energy=50.0))
+    assert second["is_50a"] is True
+    assert second["energy_kwh"] == 155.0
 
 
 def test_captured_e5_frame_reports_neutral_monitoring_bypassed():
@@ -333,6 +544,29 @@ def test_v2_backlight_and_error_history_commands_update_cached_state():
     assert updated["error_history_count"] == 0
 
 
+def test_energy_reset_withholds_the_total_until_the_device_recounts():
+    handler = HughesHandler("AA:BB", {"_device_name": "WD_E5_123"})
+    handler._cache_state(handler.parse_status(v2_frame(
+        v2_block(121.0, 10.0, 1200.0, 1000.0),
+        v2_block(120.5, 5.0, 600.0, 800.0),
+    )))
+
+    class Client:
+        async def write_gatt_char(self, characteristic, packet, response=False):
+            handler._on_v2_notification(None, v2_packet(packet[6], b"\x01"))
+
+    updated = run(handler.handle_command(Client(), {"command": "reset"}))
+    assert updated["energy_kwh"] is None
+
+    # Post-reset counters must produce the new total, not a sum carrying the
+    # pre-reset held L2 energy.
+    recounted = handler.parse_status(v2_frame(
+        v2_block(121.0, 10.0, 1200.0, 0.1),
+        v2_block(120.5, 5.0, 600.0, 0.2),
+    ))
+    assert recounted["energy_kwh"] == 0.3
+
+
 def test_v2_rejects_invalid_backlight_values_without_writing():
     handler = HughesHandler("AA:BB", {"_device_name": "WD_V5_123"})
 
@@ -401,6 +635,75 @@ def test_v2_clock_payload_uses_calendar_month_and_authentication_syncs_it():
 
     assert run(handler.authenticate(Client())) is True
     assert commands == [V2_SET_TIME]
+
+
+def test_authentication_discards_frames_left_by_the_dropped_session():
+    handler = HughesHandler("AA:BB", {"_device_name": "WD_E5_123"})
+    # Half a frame, left in the buffer when the device dropped the link.
+    handler._buffer.extend(v2_frame(v2_block(50.0, 70.0, 70000.0, 10.0))[:20])
+    fresh = v2_frame(v2_block(121.4, 14.3, 1735.0, 142.3))
+
+    class Client:
+        async def start_notify(self, characteristic, callback):
+            self.callback = callback
+
+        async def write_gatt_char(self, characteristic, packet, response=False):
+            if packet == b"!%!%,protocol,open,":
+                self.callback(None, fresh)
+                return
+            self.callback(None, v2_packet(packet[6], b"\x01"))
+
+    # Without the buffer reset the stale header consumes the fresh frame's
+    # head bytes and no initial telemetry ever arrives.
+    assert run(handler.authenticate(Client())) is True
+    assert handler._latest_state["voltage_l1"] == 121.4
+    assert handler._buffer == b""
+
+
+def test_v2_header_split_across_notifications_still_decodes():
+    handler = HughesHandler("AA:BB", {"_device_name": "WD_V5_123"})
+    frame = v2_frame(v2_block(119.8, 4.2, 503.2, 8.1))
+
+    for cut in range(1, len(V2_HEADER)):
+        handler._latest_state = None
+        handler._on_v2_notification(None, b"\x00\x11" + frame[:cut])
+        assert handler._latest_state is None
+        handler._on_v2_notification(None, frame[cut:])
+        assert handler._latest_state["voltage_l1"] == 119.8
+        assert handler._buffer == b""
+
+
+def test_v2_headerless_noise_keeps_only_a_possible_header_prefix():
+    handler = HughesHandler("AA:BB", {"_device_name": "WD_V5_123"})
+
+    handler._on_v2_notification(None, b"\x00" * 40)
+
+    assert len(handler._buffer) == len(V2_HEADER) - 1
+
+
+def test_v1_reconnect_does_not_republish_line_two_from_the_dropped_session():
+    handler = HughesHandler("AA:BB", {"_device_name": "PMD123"})
+    handler._on_v1_notification(None, v1_frame(1, energy=100.0))
+    handler._on_v1_notification(None, v1_frame(2, voltage=118.0, energy=50.0))
+    assert handler._latest_state["voltage_l2"] == 118.0
+
+    class Client:
+        async def start_notify(self, characteristic, callback):
+            # The first frame after reconnecting carries Line 1 only.
+            callback(None, v1_frame(1, voltage=122.0, energy=100.5))
+
+    assert run(handler.authenticate(Client())) is True
+    state = handler._latest_state
+    assert state["voltage_l1"] == 122.0
+    assert state["voltage_l2"] is None
+    assert state["combined_power"] is None
+    # The dual-line latch and held L2 energy keep the total from dipping.
+    assert state["is_50a"] is True
+    assert state["energy_kwh"] == 150.5
+
+    handler._on_v1_notification(None, v1_frame(2, voltage=119.0, energy=50.2))
+    assert handler._latest_state["voltage_l2"] == 119.0
+    assert handler._latest_state["energy_kwh"] == 150.7
 
 
 def test_hughes_change_aware_publishing_uses_deadbands_and_heartbeat():

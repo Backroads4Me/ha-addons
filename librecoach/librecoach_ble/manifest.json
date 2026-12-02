@@ -7,7 +7,8 @@
     "dependencies": [
         "bluetooth",
         "mqtt",
-        "hassio"
+        "hassio",
+        "http"
     ],
     "documentation": "https://librecoach.com",
     "integration_type": "hub",

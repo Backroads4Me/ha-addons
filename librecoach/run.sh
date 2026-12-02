@@ -23,7 +23,7 @@ run_orchestrator() {
 	DATA_DIR="/data"
 	STATE_FILE="$DATA_DIR/.librecoach-state.json"
 	NODERED_INSTALL_PENDING_FILE="$DATA_DIR/.librecoach-nodered-install-pending.json"
-	ADDON_VERSION=$(bashio::addon.version)
+	ADDON_VERSION=$(bashio::app.version)
 
 	# Wait for /data/options.json to exist before reading config.
 	# The Supervisor writes this before container start, so this should never wait —
@@ -187,49 +187,80 @@ run_orchestrator() {
 		fi
 	}
 
-	ensure_homeassistant_www() {
+	# Home Assistant serves <config>/www to anyone at /local, without a login.
+	# LibreCoach keeps its exports in <config>/librecoach/exports, which the
+	# librecoach_ble integration serves behind a login, so any LibreCoach file in
+	# www is removed: the fixed-name pages, prompts and recordings, and any
+	# configuration export, which is named after the coach and is recognised by
+	# its top-level export_date, rv_info and entities keys.
+	remove_public_librecoach_files() {
 		local config_dir=${HOMEASSISTANT_CONFIG_DIR:-/config}
-		HOMEASSISTANT_WWW_CREATED=false
+		local www="$config_dir/www"
+		[ -d "$www" ] || return 0
 
-		if [ ! -d "$config_dir/www" ]; then
-			mkdir -p "$config_dir/www"
-			HOMEASSISTANT_WWW_CREATED=true
-		fi
+		local name
+		for name in \
+			librecoach_import.html \
+			librecoach_download.html \
+			librecoach_download_dashboard.html \
+			librecoach_download_dashboard_default.html \
+			librecoach_download_recording.html \
+			librecoach_dashboard_prompt.txt \
+			librecoach_dashboard_prompt_default.txt \
+			librecoach_config.json \
+			librecoach_unknown_recording.json; do
+			if [ -f "$www/$name" ] && [ ! -L "$www/$name" ]; then
+				rm -f -- "$www/$name"
+				bashio::log.info "   Removed public file www/$name"
+			fi
+		done
+
+		local removed
+		removed=$(python3 - "$www" <<'PYEOF'
+import json
+import os
+import sys
+
+EXPORT_KEYS = {"export_date", "rv_info", "entities"}
+MAX_BYTES = 20 * 1024 * 1024
+
+www = sys.argv[1]
+for entry in os.scandir(www):
+    if not entry.name.endswith(".json"):
+        continue
+    if not entry.is_file(follow_symlinks=False):
+        continue
+    try:
+        if entry.stat(follow_symlinks=False).st_size > MAX_BYTES:
+            continue
+        with open(entry.path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        continue
+    if isinstance(data, dict) and EXPORT_KEYS <= data.keys():
+        os.unlink(entry.path)
+        print(entry.name)
+PYEOF
+		) || return 1
+		while IFS= read -r name; do
+			[ -n "$name" ] && bashio::log.info "   Removed public configuration export www/$name"
+		done <<<"$removed"
+		return 0
 	}
 
-	# The import page is served by Node-RED on port 1880, which Home Assistant
-	# cannot link to directly: the coach is reached by hostname, mDNS name, or
-	# IP depending on the client. This page is served by Home Assistant from
-	# /local and forwards the browser to port 1880 on the host it is already
-	# using. The /endpoint prefix is the Node-RED add-on's unauthenticated
-	# proxy path, so the owner is not asked to sign in.
-	write_import_redirect_page() {
-		local config_dir=${HOMEASSISTANT_CONFIG_DIR:-/config}
-		local page="$config_dir/www/librecoach_import.html"
-
-		cat >"$page" <<-'IMPORT_PAGE'
-			<!DOCTYPE html>
-			<html lang="en">
-			<head>
-			<meta charset="UTF-8">
-			<title>LibreCoach — Import Configuration</title>
-			<style>
-			  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-			         background: #1a1a2e; color: #e0e0e0; padding: 2rem; }
-			  a { color: #4fc3f7; }
-			</style>
-			</head>
-			<body>
-			<p>Opening the LibreCoach import page…</p>
-			<p>If nothing happens, <a id="link" href="#">open it here</a>.</p>
-			<script>
-			var target = "http://" + window.location.hostname + ":1880/endpoint/librecoach/import";
-			document.getElementById("link").href = target;
-			window.location.replace(target);
-			</script>
-			</body>
-			</html>
-		IMPORT_PAGE
+	# The librecoach_ble integration forwards import uploads to the Node-RED
+	# import route, which Node-RED's http_node basic auth protects. The password
+	# is generated once and kept in the add-on's private /data, so Node-RED is
+	# reconfigured only when it is first set.
+	NODERED_HTTP_USER="librecoach"
+	load_nodered_http_password() {
+		local file="${DATA_DIR:-/data}/.nodered_http_node_password"
+		if [ ! -s "$file" ]; then
+			(umask 077 && python3 -c 'import secrets; print(secrets.token_urlsafe(32))' >"$file.tmp") || return 1
+			mv -- "$file.tmp" "$file" || return 1
+		fi
+		NODERED_HTTP_PASSWORD=$(cat -- "$file") || return 1
+		[ -n "$NODERED_HTTP_PASSWORD" ]
 	}
 
 	# Run a command that must succeed. On failure, log a clear fatal message and
@@ -447,11 +478,18 @@ run_orchestrator() {
 		return 1
 	}
 
-	# The Supervisor runs one job at a time per add-on and rejects a start or
-	# restart issued while another holds the lock, answering "Another job is
-	# running for job group app_<slug>". An add-on update still finishing in
-	# the background is the ordinary cause, so wait for the group to clear
-	# instead of aborting startup over work that is about to succeed.
+	# The Supervisor rejects a start or restart for two transient reasons, and
+	# both clear on their own:
+	#   - It runs one job at a time per add-on and rejects a request issued
+	#     while another holds the lock, answering "Another job is running for
+	#     job group app_<slug>". An add-on update still finishing in the
+	#     background is the ordinary cause.
+	#   - While its own boot or a backup restore is still in progress it
+	#     rejects start, restart, rebuild and update calls, answering
+	#     "Supervisor is not ready to perform this operation, please try again
+	#     later". A host reboot is the ordinary cause.
+	# Wait either one out instead of aborting startup over work that is about
+	# to succeed.
 	JOB_LOCK_RETRIES=30
 	JOB_LOCK_WAIT=5
 
@@ -461,6 +499,7 @@ run_orchestrator() {
 		local retries=$JOB_LOCK_RETRIES
 		local result
 		local error_msg
+		local wait_reason
 
 		while :; do
 			result=$(api_call POST "/addons/$slug/$action")
@@ -472,7 +511,12 @@ run_orchestrator() {
 			error_msg=$(echo "$result" | jq -r '.message // "Unknown error"')
 
 			case "$error_msg" in
-			*"Another job is running"*) ;;
+			*"Another job is running"*)
+				wait_reason="Supervisor is busy with $slug; waiting to $action it"
+				;;
+			*"Supervisor is not ready"*)
+				wait_reason="Supervisor is still starting; waiting to $action $slug"
+				;;
 			*)
 				bashio::log.error "   ❌ Failed to $action $slug. API Response: $error_msg"
 				return 1
@@ -490,7 +534,7 @@ run_orchestrator() {
 				return 1
 			fi
 
-			bashio::log.info "   Supervisor is busy with $slug; waiting to $action it"
+			bashio::log.info "   $wait_reason"
 			sleep $JOB_LOCK_WAIT
 			((retries--))
 		done
@@ -521,7 +565,7 @@ run_orchestrator() {
 		local slug=$1
 		local json=$2
 		bashio::log.info "   Configuring $slug"
-		log_debug "Configuration JSON: $json"
+		log_debug "Configuration JSON: $(redact_json "$json")"
 		local result
 		result=$(api_call POST "/addons/$slug/options" "{\"options\": $json}")
 		if echo "$result" | jq -e '.result == "ok"' >/dev/null 2>&1; then
@@ -1267,18 +1311,27 @@ _See LibreCoach addon logs for more details_" \
 	MICROAIR_PASSWORD=$(bashio::config 'microair_password')
 	MICROAIR_EMAIL=$(bashio::config 'microair_email')
 
+	if ! load_nodered_http_password; then
+		bashio::log.fatal "❌ Failed to create the Node-RED import password"
+		exit 1
+	fi
+
 	if ! jq -n \
 		--argjson enabled "$MICROAIR_ENABLED" \
 		--argjson hughes_enabled "$HUGHES_ENABLED" \
 		--arg password "$MICROAIR_PASSWORD" \
 		--arg email "$MICROAIR_EMAIL" \
 		--arg slug "$OWNER_SLUG" \
+		--arg nr_user "$NODERED_HTTP_USER" \
+		--arg nr_password "$NODERED_HTTP_PASSWORD" \
 		'{
         microair_enabled: $enabled,
         hughes_enabled: $hughes_enabled,
         microair_password: $password,
         microair_email: $email,
-        addon_slug: $slug
+        addon_slug: $slug,
+        nodered_http_user: $nr_user,
+        nodered_http_password: $nr_password
     }' >/config/.librecoach-ble-config.json.tmp; then
 		bashio::log.fatal "❌ Failed to generate BLE integration config (.librecoach-ble-config.json)"
 		exit 1
@@ -1293,15 +1346,10 @@ _See LibreCoach addon logs for more details_" \
 		bashio::log.info "   Added $GITIGNORE_ENTRY to /config/.gitignore"
 	fi
 
-	# Home Assistant registers /local during frontend startup when www exists.
-	# Ensure first-time exports are available after the coordinated restart below.
 	NEEDS_HA_RESTART=false
-	ensure_homeassistant_www
-	if [ "$HOMEASSISTANT_WWW_CREATED" = "true" ]; then
-		bashio::log.info "   Created Home Assistant www directory for LibreCoach exports"
-		NEEDS_HA_RESTART=true
+	if ! remove_public_librecoach_files; then
+		bashio::log.warning "   ⚠️  Could not check www for LibreCoach configuration exports"
 	fi
-	write_import_redirect_page
 
 	# Install/update integration files (only restart if code actually changed)
 
@@ -1560,23 +1608,32 @@ An existing Node-RED installation was detected. LibreCoach needs to replace your
 		NEW_OPTIONS=$(echo "$NR_OPTIONS" | jq \
 			--arg secret "$LIBRECOACH_SECRET" \
 			--arg initcmd "$SETTINGS_INIT_CMD" \
-			'. + {"credential_secret": $secret, "ssl": false, "init_commands": [$initcmd]} | del(.users)')
+			--arg nr_user "$NODERED_HTTP_USER" \
+			--arg nr_password "$NODERED_HTTP_PASSWORD" \
+			'. + {"credential_secret": $secret, "ssl": false, "init_commands": [$initcmd], "http_node": {"username": $nr_user, "password": $nr_password}} | del(.users)')
 		set_options "$SLUG_NODERED" "$NEW_OPTIONS" || exit 1
 		NEEDS_RESTART=true
 	else
 		CURRENT_INIT_CMD=$(echo "$NR_OPTIONS" | jq -r '.init_commands[0] // empty')
 		HAS_USERS=$(echo "$NR_OPTIONS" | jq -r 'if .users then "true" else "false" end')
+		HTTP_NODE_CURRENT=$(echo "$NR_OPTIONS" | jq -r \
+			--arg nr_user "$NODERED_HTTP_USER" \
+			--arg nr_password "$NODERED_HTTP_PASSWORD" \
+			'if .http_node.username == $nr_user and .http_node.password == $nr_password then "true" else "false" end')
 
-		# Check if config needs updating (init command changed or users auth still present)
-		if [ "$CURRENT_INIT_CMD" != "$SETTINGS_INIT_CMD" ] || [ "$HAS_USERS" = "true" ]; then
+		# Check if config needs updating (init command changed, users auth still
+		# present, or the import route's http_node login missing or different)
+		if [ "$CURRENT_INIT_CMD" != "$SETTINGS_INIT_CMD" ] || [ "$HAS_USERS" = "true" ] || [ "$HTTP_NODE_CURRENT" != "true" ]; then
 			if [ -z "$CURRENT_INIT_CMD" ]; then
 				bashio::log.warning "   ⚠️  Node-RED init command is missing. Restoring."
 			else
-				bashio::log.info "   Updating Node-RED configuration (init commands)"
+				bashio::log.info "   Updating Node-RED configuration (init commands, import login)"
 			fi
 			NEW_OPTIONS=$(echo "$NR_OPTIONS" | jq \
 				--arg initcmd "$SETTINGS_INIT_CMD" \
-				'. + {"init_commands": [$initcmd]} | del(.users)')
+				--arg nr_user "$NODERED_HTTP_USER" \
+				--arg nr_password "$NODERED_HTTP_PASSWORD" \
+				'. + {"init_commands": [$initcmd], "http_node": {"username": $nr_user, "password": $nr_password}} | del(.users)')
 			set_options "$SLUG_NODERED" "$NEW_OPTIONS" || exit 1
 			NEEDS_RESTART=true
 		else

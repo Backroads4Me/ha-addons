@@ -32,7 +32,8 @@ assert_status() {
 }
 
 load_function get_addon_install_state
-load_function ensure_homeassistant_www
+load_function remove_public_librecoach_files
+load_function load_nodered_http_password
 load_function classify_nodered_install_state
 load_function mark_nodered_install_pending
 load_function is_nodered_install_pending
@@ -74,11 +75,44 @@ export ADDON_VERSION="test-version"
 export PREVENT_FLOW_UPDATES=false
 
 export HOMEASSISTANT_CONFIG_DIR="$TEST_TMP/homeassistant"
-ensure_homeassistant_www
-test "$HOMEASSISTANT_WWW_CREATED" = "true"
-test -d "$HOMEASSISTANT_CONFIG_DIR/www"
-ensure_homeassistant_www
-test "$HOMEASSISTANT_WWW_CREATED" = "false"
+# A missing www is left missing.
+remove_public_librecoach_files
+test ! -e "$HOMEASSISTANT_CONFIG_DIR/www"
+
+WWW="$HOMEASSISTANT_CONFIG_DIR/www"
+mkdir -p "$WWW"
+for name in librecoach_import.html librecoach_download.html \
+	librecoach_download_dashboard.html librecoach_download_dashboard_default.html \
+	librecoach_download_recording.html librecoach_dashboard_prompt.txt \
+	librecoach_dashboard_prompt_default.txt librecoach_config.json \
+	librecoach_unknown_recording.json; do
+	printf 'x' >"$WWW/$name"
+done
+printf '{"export_date":"d","rv_info":{},"entities":{}}' >"$WWW/Newmar_Dutch-Star_2021.json"
+printf '{"export_date":"d","entities":{}}' >"$WWW/partial.json"
+printf '[1,2]' >"$WWW/list.json"
+printf 'not json' >"$WWW/broken.json"
+printf '{"export_date":"d","rv_info":{},"entities":{}}' >"$WWW/export.txt"
+printf 'keep' >"$WWW/RV.png"
+printf '{"export_date":"d","rv_info":{},"entities":{}}' >"$TEST_TMP/outside.json"
+ln -s "$TEST_TMP/outside.json" "$WWW/linked.json"
+
+remove_public_librecoach_files
+remaining=$(cd "$WWW" && ls -A | LC_ALL=C sort | tr '\n' ' ')
+test "$remaining" = "RV.png broken.json export.txt linked.json list.json partial.json " || {
+	echo "Unexpected files left in www: $remaining" >&2
+	exit 1
+}
+test -f "$TEST_TMP/outside.json"
+
+# The Node-RED import password is generated once, private, and then reused.
+load_nodered_http_password
+FIRST_PASSWORD=$NODERED_HTTP_PASSWORD
+test "${#FIRST_PASSWORD}" -ge 40
+test "$(stat -c %a "$DATA_DIR/.nodered_http_node_password")" = "600"
+NODERED_HTTP_PASSWORD=
+load_nodered_http_password
+test "$NODERED_HTTP_PASSWORD" = "$FIRST_PASSWORD"
 
 MOCK_API_RESPONSE='{"result":"ok","data":{"installed":true}}'
 assert_status 0 get_addon_install_state "$SLUG_NODERED"

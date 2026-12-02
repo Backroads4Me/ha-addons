@@ -26,6 +26,13 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     """
     _LOGGER.info("LibreCoach BLE integration loading")
 
+    # Downloads and import serve every coach, BLE devices or not, so they are
+    # registered before anything that reads the add-on config. Imported here
+    # because the test harness has no homeassistant.components.http.
+    from .files import async_setup_files
+
+    await async_setup_files(hass)
+
     # Read config for credentials and addon slug
     conf = await _read_config(hass)
     if not conf:
