@@ -1,0 +1,41 @@
+# Fields match NOTIFY_LINK_SCHEMA in files.py.
+notify_link:
+  name: Notify with a signed link
+  description: >-
+    Posts a persistent notification whose message contains a link signed for
+    one hour. LibreCoach calls this to share configuration exports and the
+    import page.
+  fields:
+    title:
+      name: Title
+      description: Notification title.
+      required: true
+      selector:
+        text:
+    message:
+      name: Message
+      description: Notification text. "{url}" is replaced with the signed link.
+      required: true
+      selector:
+        text:
+          multiline: true
+    notification_id:
+      name: Notification ID
+      description: ID of the notification, so a later one replaces it.
+      required: true
+      selector:
+        text:
+    kind:
+      name: Kind
+      description: Whether the link downloads an export or opens the import page.
+      required: true
+      selector:
+        select:
+          options:
+            - download
+            - import
+    filename:
+      name: File name
+      description: Export file name in the exports folder. Required for downloads.
+      selector:
+        text:

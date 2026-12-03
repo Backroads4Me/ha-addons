@@ -1,3 +1,13 @@
+### 1.7.5 (Dec 3, 2026)
+
+🐛 Fixes
+
+- The LibreCoach BLE integration no longer triggers Home Assistant's "Deprecated use of the Supervisor API token" repair. It checks whether the LibreCoach app is still installed through Home Assistant's Supervisor connection, which keeps working after Home Assistant 2027.6.0.
+- Home Assistant no longer logs "Failed to load services.yaml for integration: librecoach_ble" at startup
+- The Supervisor no longer warns that LibreCoach uses the deprecated `config` map option, and the app's startup log no longer prints an s6-overlay user bundle deprecation warning
+- Node-RED's Home Assistant nodes are updated to 0.83.0 with a patched JSONata library, which closes the published JSONata code-execution advisories
+- Node-RED no longer logs an entity registry connection error when it starts before Home Assistant, for example after a host reboot
+
 ### 1.7.4 (Dec 2, 2026)
 
 🛠️ Improvements

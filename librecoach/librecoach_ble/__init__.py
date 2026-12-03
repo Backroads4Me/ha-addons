@@ -1,15 +1,14 @@
 import asyncio
 import json
 import logging
-import os
 import shutil
 from datetime import datetime
 from pathlib import Path
 
-import aiohttp
+from aiohasupervisor import SupervisorBadRequestError, SupervisorNotFoundError
 from homeassistant.components import mqtt
+from homeassistant.components.hassio import get_supervisor_client
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.typing import ConfigType
 
 from .const import DOMAIN, CONFIG_PATH
@@ -202,23 +201,15 @@ async def _read_config(hass: HomeAssistant):
 async def _monitor_addon_status(hass: HomeAssistant, slug: str):
     """Monitor add-on status and perform cleanup if uninstalled.
 
-    Uses the Supervisor REST API directly to avoid dependency on internal
-    HA Python APIs (is_hassio, hass.components.hassio) that change between releases.
+    Talks to the Supervisor through Home Assistant's Supervisor client, which
+    uses the Supervisor socket rather than Home Assistant's SUPERVISOR_TOKEN
+    (https://www.home-assistant.io/more-info/supervisor-token).
     """
     # Wait for HA to fully start and Add-ons to initialize
     await asyncio.sleep(120)
 
-    token = os.environ.get("SUPERVISOR_TOKEN")
-    if not token:
-        _LOGGER.warning("No SUPERVISOR_TOKEN — not running on HA OS. Cannot verify add-on status.")
-        return
-
-    supervisor = os.environ.get("SUPERVISOR", "http://supervisor")
-    if not supervisor.startswith("http://") and not supervisor.startswith("https://"):
-        supervisor = f"http://{supervisor}"
-    headers = {"Authorization": f"Bearer {token}"}
-    session = async_get_clientsession(hass)
-    timeout = aiohttp.ClientTimeout(total=10)
+    # The manifest depends on hassio, so the Supervisor client is always available here.
+    client = get_supervisor_client(hass)
 
     # Destructive cleanup requires repeated, unambiguous confirmations spread
     # across hours — Supervisor restarts and HA updates can briefly report
@@ -232,51 +223,38 @@ async def _monitor_addon_status(hass: HomeAssistant, slug: str):
         try:
             # Gate: only trust an "add-on absent" answer when the Supervisor
             # itself reports healthy. An unhealthy/booting Supervisor returns
-            # incomplete data that looks like absence.
-            supervisor_healthy = False
-            async with session.get(
-                f"{supervisor}/supervisor/ping",
-                headers=headers, timeout=timeout
-            ) as resp:
-                supervisor_healthy = resp.status == 200
+            # incomplete data that looks like absence. A failed ping raises and
+            # lands in the inconclusive handler below.
+            await client.supervisor.ping()
 
-            if not supervisor_healthy:
-                _LOGGER.warning(
-                    "Double-Lock (attempt %d/%d): Supervisor ping failed — result inconclusive, not counting as absence.",
-                    attempt + 1, max_retries)
-                continue
-
-            # Source 1: Check individual add-on info
-            is_in_info = False
-            async with session.get(
-                f"{supervisor}/addons/{slug}/info",
-                headers=headers, timeout=timeout
-            ) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    # An add-on info endpoint can return 200 even if uninstalled (if it's in the store)
-                    # The definitive check is if it has a non-null "version"
-                    if data.get("data", {}).get("version"):
-                        is_in_info = True
+            # Source 1: the add-on's own record, resolved the way Home
+            # Assistant's AddonManager does (homeassistant/components/hassio/
+            # addon_manager.py): the store record's installed flag, falling back
+            # to the installed record for an add-on whose repository was removed.
+            # Any other Supervisor error raises and counts as inconclusive.
+            try:
+                store_info = await client.store.addon_info(slug)
+                is_in_info = bool(store_info.installed)
+            except SupervisorNotFoundError:
+                try:
+                    await client.addons.addon_info(slug)
+                    is_in_info = True
+                except (SupervisorNotFoundError, SupervisorBadRequestError):
+                    # The Supervisor answers not-installed with 404 or 400,
+                    # depending on its version.
+                    is_in_info = False
 
             # Source 2: Check the full installed add-ons list
-            is_in_list = False
-            async with session.get(
-                f"{supervisor}/addons",
-                headers=headers, timeout=timeout
-            ) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    addons = data.get("data", {}).get("addons", [])
-                    if not addons:
-                        # An empty installed-add-ons list on a system running this
-                        # integration is implausible (Supervisor still initializing
-                        # or partial response) — treat as inconclusive.
-                        _LOGGER.warning(
-                            "Double-Lock (attempt %d/%d): Supervisor returned an empty add-on list — inconclusive, not counting as absence.",
-                            attempt + 1, max_retries)
-                        continue
-                    is_in_list = any(a.get("slug") == slug for a in addons)
+            addons = await client.addons.list()
+            if not addons:
+                # An empty installed-add-ons list on a system running this
+                # integration is implausible (Supervisor still initializing
+                # or partial response) — treat as inconclusive.
+                _LOGGER.warning(
+                    "Double-Lock (attempt %d/%d): Supervisor returned an empty add-on list — inconclusive, not counting as absence.",
+                    attempt + 1, max_retries)
+                continue
+            is_in_list = any(a.slug == slug for a in addons)
 
             if is_in_info or is_in_list:
                 _LOGGER.debug("LibreCoach add-on (%s) verified present.", slug)
@@ -284,8 +262,8 @@ async def _monitor_addon_status(hass: HomeAssistant, slug: str):
 
             confirmed_missing += 1
             _LOGGER.warning(
-                "Double-Lock (attempt %d/%d): Supervisor healthy (GET /supervisor/ping), but %s absent from both GET /addons/%s/info and GET /addons. Confirmed absences: %d/%d.",
-                attempt + 1, max_retries, slug, slug, confirmed_missing, max_retries)
+                "Double-Lock (attempt %d/%d): Supervisor healthy, but %s absent from both its add-on record and the installed add-on list. Confirmed absences: %d/%d.",
+                attempt + 1, max_retries, slug, confirmed_missing, max_retries)
         except Exception as exc:
             _LOGGER.warning("Double-Lock check error (Attempt %d/%d): [%s] %s", attempt + 1, max_retries, type(exc).__name__, exc)
         finally:
@@ -297,8 +275,8 @@ async def _monitor_addon_status(hass: HomeAssistant, slug: str):
     # errored attempt means we assume present and let the bridge continue.
     if confirmed_missing == max_retries:
         _LOGGER.warning(
-            "Double-Lock: %s confirmed absent %d times over ~%d hours with a healthy Supervisor (endpoints checked: /supervisor/ping, /addons/%s/info, /addons). Proceeding with cleanup.",
-            slug, confirmed_missing, (max_retries - 1) * retry_delay // 3600, slug)
+            "Double-Lock: %s confirmed absent %d times over ~%d hours with a healthy Supervisor (add-on record and installed add-on list). Proceeding with cleanup.",
+            slug, confirmed_missing, (max_retries - 1) * retry_delay // 3600)
         await _perform_self_cleanup(hass, slug)
     else:
         _LOGGER.warning(

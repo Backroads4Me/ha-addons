@@ -1357,7 +1357,7 @@ _See LibreCoach addon logs for more details_" \
 	get_integration_hash() {
 		local dir=$1
 		# Only hash explicit extension types and ignore all hidden paths or pycache
-		(cd "$dir" && find . -type f \( -name "*.py" -o -name "*.json" -o -name "*.png" \) \
+		(cd "$dir" && find . -type f \( -name "*.py" -o -name "*.json" -o -name "*.yaml" -o -name "*.png" \) \
 			-not -path "*/__pycache__/*" -not -path "*/.*" -exec md5sum {} + | sort -k 2 | md5sum | cut -d' ' -f1)
 	}
 
