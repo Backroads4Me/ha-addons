@@ -199,6 +199,44 @@ def test_v2_50a_frame_reports_relay_from_open_bit():
     assert opened["relay_status"] is False
 
 
+def test_v2_50a_trip_reports_relay_open_without_the_open_bit():
+    handler = HughesHandler("AA:BB", {"_device_name": "WD_E5_123"})
+    for l1_error, l2_error in ((8, 0), (3, 0), (0, 4)):
+        state = handler.parse_status(v2_frame(
+            v2_block(121.4, 0.0, 0.0, 100.0, relay=0x00, error=l1_error),
+            v2_block(120.2, 0.0, 0.0, 42.3, relay=0x01, error=l2_error),
+        ))
+        assert state["relay_status"] is False, (l1_error, l2_error)
+
+
+def test_v2_50a_non_trip_error_leaves_relay_closed():
+    handler = HughesHandler("AA:BB", {"_device_name": "WD_E5_123"})
+    state = handler.parse_status(v2_frame(
+        v2_block(121.4, 14.3, 1735.0, 100.0, relay=0x00, error=1),
+        v2_block(120.2, 8.1, 973.6, 42.3, relay=0x01),
+    ))
+    assert state["error_code"] == 1
+    assert state["relay_status"] is True
+
+
+def test_v2_50a_rejected_l2_block_error_does_not_count_as_trip():
+    handler = HughesHandler("AA:BB", {"_device_name": "WD_E5_123"})
+    state = handler.parse_status(v2_frame(
+        v2_block(121.0, 10.0, 1200.0, 1000.0, relay=0x00),
+        v2_block(30.0, 0.5, 15.0, 800.0, relay=0x01, error=8),
+    ))
+    assert state["error_code_l2"] is None
+    assert state["relay_status"] is True
+
+
+def test_v2_30a_trip_keeps_reading_relay_from_byte_42():
+    handler = HughesHandler("AA:BB", {"_device_name": "WD_V5_123"})
+    state = handler.parse_status(v2_frame(
+        v2_block(121.4, 14.3, 1735.0, 100.0, relay=0x00, error=3),
+    ))
+    assert state["relay_status"] is True
+
+
 # Frames captured from a WD_E7 on 50A shore power, before and after the relay
 # was opened with command 0x0B payload 0x02.
 E7_RELAY_CLOSED = bytes.fromhex(

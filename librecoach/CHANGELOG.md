@@ -1,3 +1,14 @@
+### 1.7.6 (Dec 20, 2026)
+
+🛠️ Improvements
+
+- Node-RED's Home Assistant nodes are updated to 0.87.0
+
+🐛 Fixes
+
+- Lights on dimmer controllers that report only brightness, such as KIB systems, now show their on, off and brightness state in Home Assistant instead of freezing or never appearing
+- The Hughes Shore Power Relay switch shows the relay open on 50A Gen 2 Watchdogs when an over-current or lost-neutral trip opens it
+
 ### 1.7.5 (Dec 3, 2026)
 
 🐛 Fixes

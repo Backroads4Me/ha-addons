@@ -34,6 +34,9 @@ V2_NEUTRAL_DETECTION = 0x0D
 V2_RELAY_ON = 0x01
 V2_RELAY_OFF = 0x02
 V2_RELAY_OPEN_BIT = 0x10
+# Over-current (E3, E4) and lost-neutral (E8) trips open a 50A relay without
+# setting V2_RELAY_OPEN_BIT: a WD_E5 left byte 42 at 0x00 through an E8 trip.
+V2_TRIP_ERROR_CODES = (3, 4, 8)
 V2_NEUTRAL_ENABLE = 0x00
 V2_NEUTRAL_DISABLE = 0x01
 
@@ -477,12 +480,19 @@ class HughesHandler(BleDeviceHandler):
         # frame ORs the line id (L1 0, L2 1) into the low bit, and a WD_E7 set
         # bit 0x10 in the first frame after an 0x0B off command. The startup
         # delay does not set it: a WD_E5 read 0x00/0x01 throughout its delay
-        # with the relay open. On 50A a clear bit means no commanded open, not
-        # a confirmed closed contactor.
+        # with the relay open. A trip does not set it either, so an E3, E4 or
+        # E8 on a valid line block also counts as open. On 50A a clear bit and
+        # no trip means no known open, not a confirmed closed contactor.
         if payload_length == 34:
             state["relay_status"] = raw[42] == 0
         else:
-            state["relay_status"] = raw[42] & V2_RELAY_OPEN_BIT == 0
+            tripped = any(
+                state[key] in V2_TRIP_ERROR_CODES
+                for key in ("error_code_l1", "error_code_l2")
+            )
+            state["relay_status"] = (
+                raw[42] & V2_RELAY_OPEN_BIT == 0 and not tripped
+            )
         if self.has_booster:
             state.update({
                 "output_voltage": struct.unpack(">I", raw[29:33])[0] / 10000,

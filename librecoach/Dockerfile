@@ -1,4 +1,4 @@
-ARG BUILD_FROM=ghcr.io/home-assistant/aarch64-base:latest
+ARG BUILD_FROM=ghcr.io/home-assistant/aarch64-base:3.24-2026.11.1
 
 # --- Build stage: install build-only tools ---
 FROM $BUILD_FROM AS builder
@@ -10,8 +10,8 @@ RUN apk add --no-cache git python3 py3-pip
 # Install Python dependencies
 RUN pip install --no-cache-dir --break-system-packages \
     python-can==4.6.1 \
-    paho-mqtt==2.1.0 \
-    websockets==16.0
+    paho-mqtt==2.2.0 \
+    websockets==17.4
 
 # Bundle the Node-RED project at the exact revision recorded in node-red.ref.
 # Only the files the add-on consumes at runtime are bundled — this tree is rsynced to

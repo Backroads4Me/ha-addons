@@ -1,2 +1,2 @@
 args:
-  BUILD_FROM: ghcr.io/home-assistant/{arch}-base:latest
+  BUILD_FROM: ghcr.io/home-assistant/{arch}-base:3.24-2026.11.1
