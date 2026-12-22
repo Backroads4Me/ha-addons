@@ -9,7 +9,7 @@ RUN apk add --no-cache git python3 py3-pip
 
 # Install Python dependencies
 RUN pip install --no-cache-dir --break-system-packages \
-    python-can==4.6.1 \
+    python-can==4.7.0 \
     paho-mqtt==2.2.0 \
     websockets==17.4
 

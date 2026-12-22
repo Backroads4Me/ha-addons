@@ -54,7 +54,7 @@ class CanBridge:
         # Open socketcan bus
         try:
             self._bus = await loop.run_in_executor(
-                None, lambda: can.Bus(channel=self.can_interface, bustype="socketcan")
+                None, lambda: can.Bus(channel=self.can_interface, interface="socketcan")
             )
         except Exception as exc:
             log.warning("CAN interface %s not available: %s", self.can_interface, exc)

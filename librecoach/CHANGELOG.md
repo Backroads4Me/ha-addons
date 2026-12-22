@@ -1,3 +1,21 @@
+### 1.7.7 (Dec 22, 2026)
+
+⚠️ Check your automations
+
+- Lights, shades, locks, water, battery and climate entities no longer belong to group devices such as "Switches" or "Water", so names no longer start with the group name. Automations and scripts that use one of those devices stop working until you choose the entity instead. LibreCoach shows a notification with the steps.
+- If "Preserve Node-RED Flow Customizations" is turned on, LibreCoach keeps your current flows, so the naming and automation changes in this release do not apply
+
+🛠️ Improvements
+
+- Node-RED's Home Assistant nodes are updated to 0.89.1
+- The Node-RED editor may show a "Home Assistant Data Migration" message. LibreCoach does not use that data, so you can choose "Ignore for now"
+
+🐛 Fixes
+
+- Exporting and importing a configuration no longer repeats the device name in entity names on Home Assistant 2026.11 and newer
+- The AI dashboard prompt includes switches you renamed on Home Assistant 2026.11 and newer
+- A light you rename to "Desk Light" shows as "Desk Light" instead of "Switches Desk Light"
+
 ### 1.7.6 (Dec 20, 2026)
 
 🛠️ Improvements
